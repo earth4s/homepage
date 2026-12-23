@@ -1,0 +1,31 @@
+name: Validate Homepage RPM packaging
+on:
+  pull_request:
+    branches: [rpm]
+  push:
+    branches: [rpm]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  validate:
+    if: github.repository == 'earth4s/homepage'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check scripts and release gates
+        run: |
+          for script in scripts/*.sh tests/*.sh; do bash -n "$script"; done
+          python3 tests/release-policy.py
+          python3 tests/stable.py
+      - name: Install RPM test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rpm createrepo-c gnupg
+      - name: Test installation, upgrades and removal
+        run: bash tests/packaging.sh --rpm
+      - name: Test signing, verification, release reuse and rotation with disposable keys
+        run: bash tests/signing.sh

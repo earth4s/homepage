@@ -1,0 +1,225 @@
+name: Build and publish Homepage RPMs
+on:
+  repository_dispatch:
+    types: [homepage-stable-release]
+  workflow_dispatch:
+    inputs:
+      test_signing:
+        description: Test signing and verification without publishing
+        type: boolean
+        default: false
+      publish:
+        description: Publish the signed stable release and catalog
+        type: boolean
+        default: false
+      packaging_release:
+        description: RPM release number (increase only for rebuilds or key rotation)
+        type: string
+        default: '1'
+      previous_signer:
+        description: For rotation only, the full previously published signing fingerprint
+        type: string
+        required: false
+
+permissions:
+  contents: read
+concurrency:
+  group: homepage-rpm-pipeline
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: github.repository == 'earth4s/homepage' && github.ref == 'refs/heads/rpm'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      sha: ${{ steps.release.outputs.sha }}
+      revision: ${{ steps.release.outputs.revision }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: rpm-builds
+          path: published
+          persist-credentials: false
+      - name: Resolve and pin the stable commit after taking the pipeline lock
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ github.event.client_payload.tag }}
+          REVISION: ${{ inputs.packaging_release || '1' }}
+          CONFLICT: ${{ inputs.test_signing && inputs.publish }}
+        run: |
+          [[ $CONFLICT != true && $REVISION =~ ^[1-9][0-9]{0,7}$ ]]
+          echo "revision=$REVISION" >> "$GITHUB_OUTPUT"
+          if [[ $GITHUB_EVENT_NAME == repository_dispatch ]]; then
+            python3 scripts/stable.py dispatch "$REQUESTED_TAG" >> "$GITHUB_OUTPUT"
+          else
+            python3 scripts/stable.py manual >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.tag != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: gethomepage/homepage
+          ref: ${{ needs.plan.outputs.sha }}
+          path: upstream
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 10
+          run_install: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Install RPM tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rpm
+      - name: Build and smoke-test the installed RPM
+        env:
+          UPSTREAM_TAG: ${{ needs.plan.outputs.tag }}
+          UPSTREAM_SHA: ${{ needs.plan.outputs.sha }}
+          RPM_PACKAGING_RELEASE: ${{ needs.plan.outputs.revision }}
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          [[ $(uname -m) == "$EXPECTED_ARCH" ]]
+          bash scripts/build-rpm.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: homepage-${{ matrix.arch }}
+          path: out/*.rpm
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  assemble:
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: homepage-*
+          merge-multiple: true
+          path: out
+      - name: Validate exact package identities and assemble the stable artifact
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          REVISION: ${{ needs.plan.outputs.revision }}
+          UPSTREAM_SHA: ${{ needs.plan.outputs.sha }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rpm
+          cd out
+          [[ $(find . -mindepth 1 | wc -l) == 2 ]]
+          for arch in x86_64 aarch64; do
+            file="homepage-${TAG#v}-$REVISION.$arch.rpm"
+            [[ "$(rpm -qp --qf '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}.rpm' "$file")" == "$file" ]]
+          done
+          echo stable > channel
+          echo "https://github.com/gethomepage/homepage/tree/$TAG" > source-url
+          echo "$UPSTREAM_SHA" > source-commit
+          if [[ $REVISION != 1 ]]; then TAG+="-$REVISION"; fi
+          echo "$TAG" > release-tag
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rpm-stable
+          path: out/
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0
+  test-signing:
+    needs: assemble
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.test_signing && !inputs.publish &&
+      github.repository == 'earth4s/homepage' && github.ref == 'refs/heads/rpm'
+    environment: rpm-signing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: rpm-builds
+          path: published
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rpm-stable
+          path: incoming
+      - name: Install signing dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rpm createrepo-c gnupg
+      - name: Sign and verify fresh packages and DNF metadata locally
+        env:
+          RPM_GPG_PRIVATE_KEY: ${{ secrets.RPM_GPG_PRIVATE_KEY }}
+          RPM_GPG_PASSPHRASE: ${{ secrets.RPM_GPG_PASSPHRASE }}
+          RPM_GPG_SUBKEY_FINGERPRINT: ${{ vars.RPM_GPG_SUBKEY_FINGERPRINT }}
+          RPM_GPG_FINGERPRINT: ${{ vars.RPM_GPG_FINGERPRINT }}
+          REQUESTED_CHANNEL: stable
+          PREVIOUS_SIGNER: ${{ inputs.previous_signer }}
+        run: bash scripts/publish-rpm.sh incoming published --test-signing
+  publish:
+    needs: [plan, assemble]
+    if: >-
+      needs.plan.result == 'success' && needs.assemble.result == 'success' &&
+      github.repository == 'earth4s/homepage' &&
+      github.ref_type == 'branch' && github.ref == 'refs/heads/rpm' &&
+      (github.event_name == 'repository_dispatch' || (github.event_name == 'workflow_dispatch' && inputs.publish == true && !inputs.test_signing))
+    environment: rpm-signing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: rpm-builds
+          path: published
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rpm-stable
+          path: incoming
+      - name: Install publishing dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rpm createrepo-c gnupg
+      - name: Sign RPMs, publish Release assets and update rpm-builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RPM_GPG_PRIVATE_KEY: ${{ secrets.RPM_GPG_PRIVATE_KEY }}
+          RPM_GPG_PASSPHRASE: ${{ secrets.RPM_GPG_PASSPHRASE }}
+          RPM_GPG_SUBKEY_FINGERPRINT: ${{ vars.RPM_GPG_SUBKEY_FINGERPRINT }}
+          REQUESTED_CHANNEL: stable
+          PREVIOUS_SIGNER: ${{ inputs.previous_signer }}
+          RPM_GPG_FINGERPRINT: ${{ vars.RPM_GPG_FINGERPRINT }}
+        run: bash scripts/publish-rpm.sh incoming published

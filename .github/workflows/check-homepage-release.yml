@@ -1,0 +1,50 @@
+name: Check for a new Homepage stable release
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: homepage-upstream-release-check
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.repository == 'earth4s/homepage' && github.ref == 'refs/heads/rpm'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: rpm-builds
+          path: published
+          persist-credentials: false
+      - name: Compare upstream stable with the published catalog
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/stable.py check >> "$GITHUB_OUTPUT"
+
+  dispatch:
+    needs: check
+    if: needs.check.outputs.tag != ''
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Dispatch a new stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          gh api --method POST "repos/$GITHUB_REPOSITORY/dispatches" \
+            -f event_type=homepage-stable-release -f "client_payload[tag]=$TAG"

@@ -1,0 +1,6 @@
+# Restart homepage.service after editing this file.
+HOSTNAME=127.0.0.1
+PORT=3000
+# List additional hostnames (including any nonstandard port), separated by commas.
+# HOMEPAGE_ALLOWED_HOSTS=dashboard.example.org
+# See https://gethomepage.dev/installation/ for password and OIDC settings.
