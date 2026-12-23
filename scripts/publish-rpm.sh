@@ -40,6 +40,8 @@ if [[ -f $incoming/channel ]]; then
 fi
 [[ -f $incoming/rpm-stable/channel && $(<"$incoming/rpm-stable/channel") == stable ]] ||
   die "No completed Stable build artifact"
+source_sha=$(<"$incoming/rpm-stable/source-commit")
+[[ $source_sha =~ ^[a-f0-9]{40}$ ]] || die "Invalid upstream commit"
 if $test_only; then
   unset GH_TOKEN GITHUB_TOKEN
   # Preserve rotation checks while keeping the published checkout untouched.
@@ -55,6 +57,9 @@ elif [[ $GITHUB_EVENT_NAME == schedule && -z $primary$signer$secret$passphrase &
 fi
 # Check the existing checkout before prepare_signer changes its public certificate.
 if [[ -f $repo/stable/latest-release ]]; then
+  if [[ $(<"$repo/stable/source-url") == "$(<"$incoming/rpm-stable/source-url")" ]]; then
+    [[ $(<"$repo/stable/source-commit") == "$source_sha" ]] || die "Published upstream tag moved"
+  fi
   old_primary=$(<"$repo/keys/FINGERPRINT")
   old_signer=$old_primary
   if [[ -f $repo/keys/SIGNING-FINGERPRINT ]]; then old_signer=$(<"$repo/keys/SIGNING-FINGERPRINT"); fi
@@ -98,6 +103,7 @@ prepare_channel() {
     expected_tag="v$version"
     if [[ $release != 1 ]]; then expected_tag+="-$release"; fi
     [[ $tag == "$expected_tag" ]] || die "Release tag and RPM version disagree"
+    [[ $(basename "$rpmfile") == "homepage-$version-$release.$arch.rpm" ]] || die "Unexpected RPM filename"
     verify_package "$rpmfile"
     mkdir -p "$dir/$arch"
     cp "$rpmfile" "$dir/$arch/"
@@ -123,6 +129,7 @@ PYMETA
   done
   printf '%s\n' "$tag" > "$repo/$channel/latest-release"
   printf '%s\n' "$source_url" > "$repo/$channel/source-url"
+  echo "$source_sha" > "$repo/$channel/source-commit"
   cat > "$repo/homepage-$channel.repo" <<REPO
 [homepage-$channel]
 name=321st Homepage $channel
@@ -133,7 +140,12 @@ repo_gpgcheck=1
 gpgkey=https://rpm.321st.dev/homepage/keys/RPM-GPG-KEY-321st
 sslverify=1
 REPO
-  if ! $test_only; then git -C "$repo" add -- keys "$channel" "homepage-$channel.repo"; fi
+  # A direct GitHub mirror is usable even before the next website refresh.
+  sed 's|https://rpm.321st.dev/homepage/|https://raw.githubusercontent.com/earth4s/homepage/rpm-builds/|g' \
+    "$repo/homepage-$channel.repo" > "$repo/homepage-github.repo"
+  if ! $test_only; then
+    git -C "$repo" add -- keys "$channel" "homepage-$channel.repo" homepage-github.repo
+  fi
 }
 
 # Verify both packages and repository signatures before creating a public Release.
@@ -148,7 +160,7 @@ if [[ -f $work/stable/new-release ]]; then
   tag=$(<"$repo/stable/latest-release")
   source_url=$(<"$repo/stable/source-url")
   gh release create "$tag" "$work/stable/rpms/"*.rpm -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest=false \
-    --title "Homepage ${source_url##*/}" --notes "Unofficial Homepage RPMs for x86_64 and aarch64 (ARM64). [Upstream source]($source_url) · [Packaging source](https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA)"
+    --title "Homepage ${source_url##*/}" --notes "Unofficial Homepage RPMs for x86_64 and aarch64 (ARM64). [Upstream source](https://github.com/gethomepage/homepage/tree/$source_sha) · [Packaging source](https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA)"
 fi
 if ! git -C "$repo" diff --cached --quiet; then
   git -C "$repo" -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "Publish stable RPM metadata signed by $signer"

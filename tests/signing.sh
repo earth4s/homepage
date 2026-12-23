@@ -32,6 +32,7 @@ GH
 chmod 700 bin/gh
 mkdir -p incoming/rpm-stable
 echo stable > incoming/rpm-stable/channel
+echo "$GITHUB_SHA" > incoming/rpm-stable/source-commit
 echo v1.0 > incoming/rpm-stable/release-tag
 echo https://github.com/gethomepage/homepage/tree/v1.0 > incoming/rpm-stable/source-url
 cat > fixture.spec <<'SPEC'
@@ -118,6 +119,13 @@ cert=$keys/RPM-GPG-KEY-321st
 cp "$cert" first.asc
 old=$RPM_GPG_SUBKEY_FINGERPRINT
 [[ $(<"$keys/SIGNING-FINGERPRINT") == "$old" ]]
+[[ $(<published/stable/source-commit) == "$GITHUB_SHA" ]]
+grep -Fqx 'baseurl=https://raw.githubusercontent.com/earth4s/homepage/rpm-builds/stable/$basearch/' published/homepage-github.repo
+grep -Fqx 'baseurl=https://rpm.321st.dev/homepage/stable/$basearch/' published/homepage-stable.repo
+echo 2222222222222222222222222222222222222222 > incoming/rpm-stable/source-commit
+reject "moved upstream tag"
+grep -q 'Published upstream tag moved' reject.log
+echo "$GITHUB_SHA" > incoming/rpm-stable/source-commit
 publish # Verify and reuse the immutable assets.
 [[ $(<published/stable/latest-release) == v1.0 ]]
 [[ -d releases/v1.0 ]]
