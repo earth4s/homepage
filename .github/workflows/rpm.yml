@@ -1,5 +1,9 @@
 name: Build and publish Homepage RPMs
 on:
+  # One-time validation of the unsigned build on the packaging branch.
+  push:
+    branches: [rpm]
+    paths: ['.github/workflows/rpm.yml']
   repository_dispatch:
     types: [homepage-stable-release]
   workflow_dispatch:
