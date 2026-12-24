@@ -23,6 +23,11 @@ on:
 
 permissions:
   contents: read
+
+# The build runs upstream code. Keep its cache separate from trusted jobs
+# by disabling Actions cache access throughout the release workflow.
+cache-mode: none
+
 concurrency:
   group: homepage-rpm-pipeline
   cancel-in-progress: false
